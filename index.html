@@ -849,6 +849,8 @@ const SUPABASE_URL = 'https://coscmcajdrznjnuapgwi.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_FDiAkxqUVrQWq8eBjwEERQ_UD1o_rZ2';
 const ADMIN_AUTH_EMAIL = 'mdariankhan667@gmail.com';
 let papiyaSupabase = null, cloudReady = false, cloudWriteTimer = null, cloudBusy = false, cloudCatalogLoaded = false;
+let cloudLastError = '', cloudRestorePromise = null, suppressDirtyCount = 0;
+let lastCloudToastAt = 0, lastCloudToastMsg = '';
 /* Fast-load: the Supabase library loads with defer, so the client is created
    lazily on first use instead of at script load. If the library failed to
    load, the shop still works from local/seed data. */
@@ -863,34 +865,162 @@ function getSupabase() {
 }
 const cloudPayload = () => ({ products: LS.get('products', null), settings: LS.get('settings', null) });
 const privateCloudPayload = () => ({ orders: LS.get('orders', []), users: LS.get('users', []) });
+/* Admin-save fix: products/settings edited locally while admin is logged in
+   set a persistent dirty flag. It is cleared ONLY after the cloud upsert
+   succeeds, and while it is set the cloud catalog must never overwrite the
+   local one — that overwrite is what made newly added products vanish. */
+function isDirty() { try { return localStorage.getItem('papiya_dirty') === '1'; } catch (e) { return false; } }
+function setDirty() { try { localStorage.setItem('papiya_dirty', '1'); } catch (e) {} }
+function clearDirty() { try { localStorage.removeItem('papiya_dirty'); } catch (e) {} }
+function markDirtyIfAdminEdit(k) {
+  if ((k === 'products' || k === 'settings') && !cloudBusy && suppressDirtyCount === 0 &&
+      sessionStorage.getItem('papiya_admin') === '1') setDirty();
+}
+/* Cloud-save failures must be visible, not console-only. Throttled so a
+   failing connection does not spam a toast on every edit. */
+function toastCloudSaveFailure(reason) {
+  const msg = reason || 'Cloud save failed. Changes are kept on this browser only.';
+  const now = Date.now();
+  if (msg === lastCloudToastMsg && now - lastCloudToastAt < 20000) return;
+  lastCloudToastAt = now; lastCloudToastMsg = msg;
+  toast(msg, 'warn');
+}
+/* Push local products/settings (+ private state and orders) to Supabase.
+   Returns true only when the site-state upsert succeeded; the dirty flag
+   is cleared at exactly that point. Never toasts by itself — callers do. */
+async function pushCloudState() {
+  const sb = getSupabase();
+  if (!sb) { cloudLastError = 'Supabase connection not found. Changes are kept on this browser only.'; return false; }
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    if (!session || (session.user.email || '').toLowerCase() !== ADMIN_AUTH_EMAIL) {
+      cloudLastError = 'Admin session expired. Please log in again so changes reach the cloud.';
+      return false;
+    }
+    const { error } = await sb.from('papiya_site_state').upsert({ id: 'main', ...cloudPayload(), updated_at: new Date().toISOString() });
+    if (error) { cloudLastError = 'Cloud save failed: ' + error.message; console.error('Cloud save failed:', error.message); return false; }
+    clearDirty();
+    cloudLastError = '';
+    const { error: privateError } = await sb.from('papiya_private_state').upsert({ id: 'main', ...privateCloudPayload(), updated_at: new Date().toISOString() });
+    if (privateError) { cloudLastError = 'Private cloud save failed: ' + privateError.message; console.error('Private cloud save failed:', privateError.message); return false; }
+    const orders = LS.get('orders', []);
+    if (orders.length) {
+      const rows = orders.map(o => ({ id: String(o.id), order_data: o, updated_at: new Date().toISOString() }));
+      const { error: orderError } = await sb.from('papiya_orders').upsert(rows, { onConflict: 'id' });
+      if (orderError) { cloudLastError = 'Order cloud sync failed: ' + orderError.message; console.error('Order cloud sync failed:', orderError.message); return false; }
+    }
+    return true;
+  } catch (e) {
+    cloudLastError = 'Cloud save failed: ' + (e && e.message ? e.message : e);
+    console.error('Cloud save failed:', e);
+    return false;
+  }
+}
+/* True when the local catalog is exactly the untouched 17-product seed set
+   (e.g. browser storage was cleared mid-admin-session). Such a catalog must
+   never be pushed over the real cloud catalog. */
+function looksLikeSeedCatalog() {
+  const ps = LS.get('products', null);
+  if (!Array.isArray(ps) || ps.length !== 17) return false;
+  const seedIds = {};
+  seedProducts().forEach(p => { seedIds[p.id] = true; });
+  return ps.every(p => p && seedIds[p.id]);
+}
+/* After a page refresh the admin flag survives in sessionStorage but
+   cloudReady does not. Verify the Supabase session and re-enable cloud
+   saves; push any unsynced local changes instead of pulling over them. */
+function restoreCloudSession() {
+  if (cloudReady) return Promise.resolve(true);
+  if (sessionStorage.getItem('papiya_admin') !== '1') return Promise.resolve(false);
+  if (cloudRestorePromise) return cloudRestorePromise;
+  cloudRestorePromise = (async () => {
+    try {
+      const sb = getSupabase();
+      if (!sb) {
+        cloudLastError = 'Supabase connection not found. Changes are kept on this browser only.';
+        toastCloudSaveFailure(cloudLastError);
+        return false;
+      }
+      const { data: { session } } = await sb.auth.getSession();
+      if (!session || (session.user.email || '').toLowerCase() !== ADMIN_AUTH_EMAIL) {
+        sessionStorage.removeItem('papiya_admin');
+        cloudLastError = 'Admin session expired. Please log in again — unsaved changes are kept on this browser.';
+        toast(cloudLastError, 'warn');
+        return false;
+      }
+      cloudReady = true;
+      if (isDirty()) {
+        if (looksLikeSeedCatalog()) {
+          /* Local data is just the seed set: pull the real cloud catalog
+             instead of pushing seeds over it. */
+          const { data, error } = await sb.from('papiya_site_state').select('products,settings').eq('id', 'main').maybeSingle();
+          if (!error && data && Array.isArray(data.products) && data.products.length) {
+            cloudBusy = true;
+            ['products', 'settings'].forEach(k => { if (data[k] != null) localStorage.setItem('papiya_' + k, JSON.stringify(data[k])); });
+            cloudCatalogLoaded = true;
+            cloudBusy = false;
+            clearDirty();
+            return true;
+          }
+        }
+        const pushed = await pushCloudState();
+        if (!pushed) toastCloudSaveFailure(cloudLastError);
+      }
+      return true;
+    } catch (e) {
+      cloudLastError = 'Cloud sync could not restart: ' + (e && e.message ? e.message : e);
+      toastCloudSaveFailure(cloudLastError);
+      return false;
+    } finally {
+      cloudRestorePromise = null;
+    }
+  })();
+  return cloudRestorePromise;
+}
+async function ensureCloudReady() {
+  if (cloudReady) return true;
+  if (sessionStorage.getItem('papiya_admin') === '1') await restoreCloudSession();
+  return cloudReady;
+}
 function scheduleCloudSave() {
-  if (!cloudReady || cloudBusy || sessionStorage.getItem('papiya_admin') !== '1') return;
+  if (cloudBusy || sessionStorage.getItem('papiya_admin') !== '1') return;
   clearTimeout(cloudWriteTimer);
   cloudWriteTimer = setTimeout(async () => {
-    const sb = getSupabase();
-    if (!sb) return;
-    try {
-      const { data: { session } } = await sb.auth.getSession();
-      if (!session || (session.user.email || '').toLowerCase() !== ADMIN_AUTH_EMAIL) return;
-      const { error } = await sb.from('papiya_site_state').upsert({ id: 'main', ...cloudPayload(), updated_at: new Date().toISOString() });
-      if (error) { console.error('Cloud save failed:', error.message); return; }
-      const { error: privateError } = await sb.from('papiya_private_state').upsert({ id: 'main', ...privateCloudPayload(), updated_at: new Date().toISOString() });
-      if (privateError) console.error('Private cloud save failed:', privateError.message);
-      const orders = LS.get('orders', []);
-      if (orders.length) {
-        const rows = orders.map(o => ({ id: String(o.id), order_data: o, updated_at: new Date().toISOString() }));
-        const { error: orderError } = await sb.from('papiya_orders').upsert(rows, { onConflict: 'id' });
-        if (orderError) console.error('Order cloud sync failed:', orderError.message);
-      }
-    } catch (e) { console.error('Cloud save failed:', e); }
+    const ready = await ensureCloudReady();
+    if (!ready) { toastCloudSaveFailure(cloudLastError || 'Cloud sync is not ready. Changes are kept on this browser only.'); return; }
+    const pushed = await pushCloudState();
+    if (!pushed) toastCloudSaveFailure(cloudLastError);
   }, 650);
 }
+/* Immediate cloud push (used by the product editor so its toast is honest). */
+async function flushCloudSave() {
+  clearTimeout(cloudWriteTimer);
+  const ready = await ensureCloudReady();
+  if (!ready) return false;
+  return pushCloudState();
+}
 async function loadCloudState() {
+  /* Unsynced local admin changes win over the cloud catalog: push them up
+     (or leave them untouched with a warning), never pull over them. */
+  if (isDirty()) {
+    if (sessionStorage.getItem('papiya_admin') === '1') {
+      const restored = await restoreCloudSession();
+      if (restored && isDirty()) {
+        const pushed = await pushCloudState();
+        if (!pushed) toastCloudSaveFailure(cloudLastError);
+      }
+    } else {
+      toastCloudSaveFailure('Unsynced changes are saved on this browser only. Log in as Admin to sync them to the cloud.');
+    }
+    return;
+  }
   const sb = getSupabase();
   if (!sb) return;
   try {
     const { data, error } = await sb.from('papiya_site_state').select('products,settings').eq('id', 'main').maybeSingle();
     if (error) { console.warn('Cloud state not loaded:', error.message); return; }
+    /* An admin edit may have landed while the fetch was in flight. */
+    if (isDirty()) { scheduleCloudSave(); return; }
     if (data) {
       cloudBusy = true;
       ['products', 'settings'].forEach(k => { if (data[k] != null) localStorage.setItem('papiya_' + k, JSON.stringify(data[k])); });
@@ -907,16 +1037,25 @@ async function syncAfterAdminLogin() {
     sessionStorage.removeItem('papiya_admin');
     toast('Please log in with the Supabase Admin email.', 'warn'); return false;
   }
-  const { data, error } = await sb.from('papiya_site_state').select('products,settings').eq('id', 'main').maybeSingle();
-  if (error) { sessionStorage.removeItem('papiya_admin'); toast('Cloud data could not be read: ' + error.message, 'warn'); return false; }
-  const hasCloudData = data && (Array.isArray(data.products) || data.settings);
-  if (hasCloudData) {
-    cloudBusy = true;
-    ['products', 'settings'].forEach(k => { if (data[k] != null) localStorage.setItem('papiya_' + k, JSON.stringify(data[k])); });
-    cloudBusy = false;
-  } else {
-    const { error: saveError } = await sb.from('papiya_site_state').upsert({ id: 'main', ...cloudPayload(), updated_at: new Date().toISOString() });
-    if (saveError) { sessionStorage.removeItem('papiya_admin'); toast('First cloud save failed: ' + saveError.message, 'warn'); return false; }
+  /* Unsynced local admin changes (dirty flag) are newer than the cloud:
+     keep them and push after login instead of pulling the old catalog
+     over them. A seed-only local catalog is the exception — pull then. */
+  const pushLocalAfterLogin = isDirty() && !looksLikeSeedCatalog();
+  if (!pushLocalAfterLogin) {
+    const { data, error } = await sb.from('papiya_site_state').select('products,settings').eq('id', 'main').maybeSingle();
+    if (error) { sessionStorage.removeItem('papiya_admin'); toast('Cloud data could not be read: ' + error.message, 'warn'); return false; }
+    const hasCloudData = data && (Array.isArray(data.products) || data.settings);
+    if (hasCloudData) {
+      cloudBusy = true;
+      ['products', 'settings'].forEach(k => { if (data[k] != null) localStorage.setItem('papiya_' + k, JSON.stringify(data[k])); });
+      cloudCatalogLoaded = true;
+      cloudBusy = false;
+      clearDirty();
+    } else {
+      const { error: saveError } = await sb.from('papiya_site_state').upsert({ id: 'main', ...cloudPayload(), updated_at: new Date().toISOString() });
+      if (saveError) { sessionStorage.removeItem('papiya_admin'); toast('First cloud save failed: ' + saveError.message, 'warn'); return false; }
+      clearDirty();
+    }
   }
   const { data: privateData, error: privateError } = await sb.from('papiya_private_state').select('orders,users').eq('id', 'main').maybeSingle();
   if (privateError) { sessionStorage.removeItem('papiya_admin'); toast('Private cloud data could not be read: ' + privateError.message, 'warn'); return false; }
@@ -937,17 +1076,25 @@ async function syncAfterAdminLogin() {
     cloudBusy = true; localStorage.setItem('papiya_orders', JSON.stringify(Array.from(merged.values()).sort((a,b) => Number(b.date || 0) - Number(a.date || 0)))); cloudBusy = false;
   }
   cloudReady = true;
+  if (pushLocalAfterLogin) {
+    const pushed = await pushCloudState();
+    if (!pushed) toast(cloudLastError || 'Unsynced changes could not be saved to the cloud yet.', 'warn');
+  }
   return true;
 }
 const LS = {
   get(k, fb) { try { const v = localStorage.getItem('papiya_' + k); return v == null ? fb : JSON.parse(v); } catch (e) { return fb; } },
-  set(k, v)  { try { localStorage.setItem('papiya_' + k, JSON.stringify(v)); scheduleCloudSave(); return true; } catch (e) { return false; } },
-  del(k)     { localStorage.removeItem('papiya_' + k); scheduleCloudSave(); }
+  /* Returns false when the browser storage quota is full — callers that
+     matter (product editor) must check this instead of assuming success. */
+  set(k, v)  { try { localStorage.setItem('papiya_' + k, JSON.stringify(v)); markDirtyIfAdminEdit(k); scheduleCloudSave(); return true; } catch (e) { return false; } },
+  del(k)     { localStorage.removeItem('papiya_' + k); markDirtyIfAdminEdit(k); scheduleCloudSave(); }
 };
 const DB = {
-  get products()  { let p = LS.get('products', null); if (!p) { p = seedProducts(); LS.set('products', p); } return p; },
+  /* Seed writes are not admin edits: never mark them dirty, or a fresh
+     browser could push the seed catalog over the real cloud catalog. */
+  get products()  { let p = LS.get('products', null); if (!p) { p = seedProducts(); suppressDirtyCount++; LS.set('products', p); suppressDirtyCount--; } return p; },
   set products(v) { LS.set('products', v); },
-  get settings()  { let s = LS.get('settings', null); if (!s) { s = seedSettings(); LS.set('settings', s); } return s; },
+  get settings()  { let s = LS.get('settings', null); if (!s) { s = seedSettings(); suppressDirtyCount++; LS.set('settings', s); suppressDirtyCount--; } return s; },
   set settings(v) { LS.set('settings', v); },
   get orders()    { return LS.get('orders', []); },
   set orders(v)   { LS.set('orders', v); },
@@ -961,12 +1108,15 @@ const DB = {
   set session(v)  { if (v) LS.set('session', v); else LS.del('session'); }
 };
 // Set the shop's contact number on every browser if the old placeholder is still present.
+// Automatic fix re-applied on every load — not an admin edit, so no dirty flag.
 try {
   const contactSettings = DB.settings;
   if (!contactSettings.whatsapp || /X{4,}/i.test(contactSettings.whatsapp)) contactSettings.whatsapp = '8801911401793';
   if (!contactSettings.phoneDisplay || /X{4,}/i.test(contactSettings.phoneDisplay)) contactSettings.phoneDisplay = '01911401793';
+  suppressDirtyCount++;
   DB.settings = contactSettings;
-} catch (e) {}
+  suppressDirtyCount--;
+} catch (e) { suppressDirtyCount = 0; }
 const findProduct = id => DB.products.find(p => p.id === id);
 const discountPct = p => p.oldPrice > p.price ? Math.round((1 - p.price / p.oldPrice) * 100) : 0;
 const stars = r => '★'.repeat(Math.round(r)) + '☆'.repeat(5 - Math.round(r));
@@ -1869,7 +2019,13 @@ function initAdmin() {
     $('#adPass').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
     return;
   }
-  $('#adLogout').onclick = () => { sessionStorage.removeItem('papiya_admin'); toast('Logged out'); location.hash = '#/'; };
+  $('#adLogout').onclick = () => {
+    const unsynced = isDirty();
+    sessionStorage.removeItem('papiya_admin');
+    cloudReady = false;
+    toast(unsynced ? 'Logged out. Unsynced changes are kept on this browser — log in again to sync them.' : 'Logged out', unsynced ? 'warn' : undefined);
+    location.hash = '#/';
+  };
   $$('[data-atab]').forEach(b => b.onclick = () => { adminTab = b.dataset.atab; route(); });
   initAdminTab();
 }
@@ -2012,7 +2168,7 @@ function downscaleImage(file, cb) {
   img.onerror = () => { URL.revokeObjectURL(url); toast('Photo could not be read', 'warn'); };
   img.src = url;
 }
-function saveProductEditor() {
+async function saveProductEditor() {
   const name = $('#peName').value.trim();
   const price = +$('#pePrice').value || 0;
   const stock = +$('#peStock').value || 0;
@@ -2039,17 +2195,31 @@ function saveProductEditor() {
     flash: $('#peFlash').checked
   };
   if (!data.sizes.length) data.sizes = SIZES_DEFAULT.slice();
+  const isNewProduct = !editingProductId;
   if (editingProductId) {
     const p = products.find(x => x.id === editingProductId);
-    Object.assign(p, data);
-    toast('Product updated ✓', 'ok');
+    if (p) Object.assign(p, data);
   } else {
     products.unshift({ id: 'p' + Date.now().toString(36), sold: 0, ...data });
-    toast('New product added 🎉', 'ok');
   }
-  DB.products = products;
+  /* Save first, toast after — and only claim success when the save really
+     happened. LS.set returns false when browser storage is full; then the
+     editor stays open so the product details are not lost. */
+  const savedLocally = LS.set('products', products);
+  if (!savedLocally) {
+    toast('Could not save: browser storage is full. Use smaller photos or remove old products, then try again.', 'warn');
+    return;
+  }
   closeModal();
   route();
+  const pushed = await flushCloudSave();
+  if (pushed) {
+    toast(isNewProduct ? 'New product added 🎉' : 'Product updated ✓', 'ok');
+  } else if (cloudReady) {
+    toast(cloudLastError || 'Saved on this browser, but the cloud save failed. It will retry — do not clear browser data.', 'warn');
+  } else {
+    toast('Saved on this browser only — cloud sync is not ready. Log in again so it reaches the cloud.', 'warn');
+  }
 }
 
 /* ── Admin: orders ────────────────────────────────── */
@@ -2474,9 +2644,23 @@ function route() {
 async function syncCloudInBackground() {
   const beforeP = localStorage.getItem('papiya_products');
   const beforeS = localStorage.getItem('papiya_settings');
-  await loadCloudState();
+  const wasDirty = isDirty();
+  /* Refresh case: admin flag survived, cloudReady did not. Restore the
+     session (and push unsynced changes) before any cloud pull. */
+  if (sessionStorage.getItem('papiya_admin') === '1') await restoreCloudSession();
+  /* If unsynced local changes were just pushed, local state is the newest
+     copy — do not pull the cloud catalog back over it in the same sync.
+     Only retry via loadCloudState when the push did not happen/failed
+     and an admin session is still present. */
+  if (!wasDirty) await loadCloudState();
+  else if (isDirty() && sessionStorage.getItem('papiya_admin') === '1') await loadCloudState();
   if (LS.get('seed_v', 0) !== 2) {
-    if (!cloudCatalogLoaded) { LS.del('products'); LS.del('settings'); void DB.products; void DB.settings; }
+    /* Never clear local data when unsynced admin changes exist(ed). */
+    if (!cloudCatalogLoaded && !wasDirty && !isDirty()) {
+      cloudBusy = true;
+      LS.del('products'); LS.del('settings'); void DB.products; void DB.settings;
+      cloudBusy = false;
+    }
     LS.set('seed_v', 2);
   }
   migrateStore();
