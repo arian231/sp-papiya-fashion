@@ -1,0 +1,39 @@
+name: Temporary unzip deploy
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip and commit
+        run: |
+          set -e
+          ls -la
+          unzip -l SP_PAPIYA_FASHION_Admin_Save_Fix.zip | head -n 100
+          rm -rf /tmp/extract && mkdir -p /tmp/extract
+          unzip -o SP_PAPIYA_FASHION_Admin_Save_Fix.zip -d /tmp/extract
+          SRC=/tmp/extract
+          if [ ! -f "$SRC/index.html" ]; then
+            FOUND=$(find /tmp/extract -maxdepth 2 -name index.html | head -n 1)
+            if [ -n "$FOUND" ]; then SRC=$(dirname "$FOUND"); fi
+          fi
+          echo "Source dir: $SRC"
+          ls -la "$SRC"
+          cp -a "$SRC"/. ./
+          rm -f SP_PAPIYA_FASHION_Admin_Save_Fix.zip
+          rm -rf __MACOSX
+          find . -name .DS_Store -delete
+          ls -l index.html CNAME
+          wc -c index.html
+          grep -c restoreCloudSession index.html || true
+          grep -c papiya_dirty index.html || true
+          cat CNAME
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- . ':(exclude).github/workflows/unzip-tmp.yml'
+          git status --short
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git commit -m "Deploy admin save fix build (unzip)"
+          git push
